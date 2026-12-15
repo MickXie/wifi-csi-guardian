@@ -39,3 +39,4 @@ data/events.db
 !.env.example
 config/*.local.*
 results/finals/raw/
+data/demo_logs/

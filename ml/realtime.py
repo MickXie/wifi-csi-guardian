@@ -301,7 +301,8 @@ class _View:
 
 # ---------------- 警報輸出 ----------------
 class Alerts:
-    def __init__(self, voice=True):
+    def __init__(self, voice=True, prefix=""):
+        self.prefix = prefix                     # 重播時加「【重播展示】」，不和真實警報混淆
         self.voice = voice and subprocess.run(["which", "say"], capture_output=True).returncode == 0
         self.tg = (os.environ.get("TELEGRAM_BOT_TOKEN"), os.environ.get("TELEGRAM_CHAT_ID"))
         self.last_wall, self.last_text = None, ""
@@ -309,7 +310,7 @@ class Alerts:
     def __call__(self, t_event, p):
         self.last_wall = time.time()
         self.last_text = f"{datetime.now():%H:%M:%S} 偵測到跌倒（信心 {p:.0%}）"
-        msg = f"⚠ 浴室偵測到疑似跌倒（{datetime.now():%H:%M:%S}，模型信心 {p:.0%}），請立即確認長輩狀況。"
+        msg = f"{self.prefix}⚠ 浴室偵測到疑似跌倒（{datetime.now():%H:%M:%S}，模型信心 {p:.0%}），請立即確認長輩狀況。"
         print("\n" + "!" * 60 + f"\n{msg}\n" + "!" * 60, flush=True)
         if self.voice:
             subprocess.Popen(["say", "-v", "Meijia", "-r", "190", "偵測到跌倒，請立即確認"])
@@ -318,6 +319,7 @@ class Alerts:
 
     def system(self, msg):
         """系統狀態通知（例如「系統暫時無法監測」），不是跌倒警報：不出語音"""
+        msg = self.prefix + msg
         print(f"\n[系統通知] {msg}", flush=True)
         if all(self.tg):
             threading.Thread(target=self._telegram, args=(msg,), daemon=True).start()
@@ -642,7 +644,7 @@ def main():
     os.makedirs(os.path.join(ROOT, "data", "raw", day), exist_ok=True)
     save = os.path.join(ROOT, "data", "raw", day, f"realtime_{datetime.now():%H%M%S}.csv")
     q = queue.Queue()
-    alerts = Alerts(voice=not args.no_voice)
+    alerts = Alerts(voice=not args.no_voice, prefix="【重播展示：浴室錄製資料】" if args.simulate else "")
     print("Telegram：" + ("已設定" if all(alerts.tg) else "沒有設定（只用畫面和語音）"))
     eng = Engine(model, on_alarm=alerts, gate=gate, cal_sec=args.calib_sec)
     if args.simulate:
