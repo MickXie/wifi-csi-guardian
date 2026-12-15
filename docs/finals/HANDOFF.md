@@ -2,7 +2,7 @@
 
 > 完整計畫：[`docs/finals/plan.md`](plan.md)（W1～W9、取捨順序、當天清單）。
 > 這份檔案只記「現在做到哪、下一步做什麼、要注意什麼」。**每次停下來前都要更新這份並 push。**
-> 最後更新：2026/12/15
+> 最後更新：2026/12/15（W1／W2 程式完成）
 
 ## 怎麼接手（給下一個 Claude Code / 組員）
 1. `git clone https://github.com/MickXie/wifi-csi-guardian.git`（fork；原始 repo 是 `OscarAFK-code/wifi-csi-guardian`，MickXie 沒有推送權限）
@@ -40,14 +40,32 @@
 | 項目 | 優先 | 狀態 | 分支 | 備註 |
 |---|---|---|---|---|
 | 交接機制（本檔、plan.md） | — | ✅ | `finals/handoff` | |
-| W2 觀察品質閘門 | P0 | ⏳ | `finals/quality-gate` | |
-| W1 展場模式、preflight、launcher、換頻道 SOP | P0 | ⏳ | `finals/booth-mode` | |
+| W2 觀察品質閘門 | P0 | 🧪 | `finals/realtime-w1w2` | 程式＋14 個測試完成；待開發機跑 `gate_check.py` 與實機拔線測試 |
+| W1 展場模式、preflight、launcher、換頻道 SOP | P0 | 🧪 | `finals/realtime-w1w2` | 程式完成（合成資料測過）；待開發機：編三種頻道韌體、預演 |
 | W6 海報、短片、解說稿 | P1 | ⏳ | `finals/poster` | 海報 12/17 晚定稿、12/18 送印 |
 | W3 日常使用誤報 | P1 | ⏳ | — | 開發機＋浴室錄製 |
 | W4 事件紀錄、每日統計、LLM 報告、儀表板 | P1 | ⏳ | `finals/dashboard` | |
 | W5 架構文件 | P1 | ⏳ | `finals/architecture` | |
 | W8 詢答手冊 | P1 | ⏳ | `finals/qa` | |
 | W7 測試、CI、REPRODUCE.md | P1 | ⏳ | `finals/tests` | |
+
+## 開發機下一步（W1、W2 驗收）——照順序
+```bash
+cd ~/wifi-csi-guardian && source activate.sh
+git remote add mick https://github.com/MickXie/wifi-csi-guardian.git   # 第一次才需要
+git fetch mick && git switch -c finals/realtime-w1w2 mick/finals/realtime-w1w2
+pip install pytest -c <(pip freeze)            # 只裝 pytest，不動 ESP-IDF 的套件
+python -m pytest -q tests                       # 應該 14 passed
+python ml/realtime_check.py S03 S03b            # ① 初賽重播驗證要和以前一樣：即時 6/12、2.8 次/時
+python ml/gate_check.py                         # ② 真實資料驗證閘門 → 填 results/finals/quality_gate.md 的 B 表
+python tools/preflight.py                       # ③ 接上 B：應該全綠（記下花了幾秒）
+python ml/realtime.py --mode booth --calib-sec 25   # ④ 展場模式；拔 B 的 USB → 3 秒內「無法判定：資料中斷」
+python ml/realtime.py --simulate data/raw/nb/S03b_20261201/csi.csv --from-sec 28   # ⑤ 重播：第 134 秒附近警報
+bash firmware/build_channels.sh                 # ⑥ 頻道 1/6/11 韌體 → 照 docs/finals/channel_sop.md 燒錄測試
+```
+- ①～⑤ 都過 → 合併 `finals/realtime-w1w2` 到 main；記到 `docs/progress.md`
+- 預演：照 `results/finals/booth_rehearsal.md` 填；誤報太多只調 `config/booth.yaml`
+- ⚠ 如果 ① 的數字和以前不一樣：**不要合併**，先比對 `--no-gate`（閘門關掉應該完全一樣）
 
 ## 需要使用者決定或提供
 - 零件實際購買價格（W8 Q11）
@@ -56,4 +74,5 @@
 - 隊名、學校、指導老師要不要上海報（海報會公開展示，但不進 git 也可以：用本機設定檔填）
 
 ## 工作紀錄（新的寫在最上面）
+- 12/15：W1／W2 程式完成（分支 `finals/realtime-w1w2`）：`ml/quality_gate.py`、`realtime.py --mode booth --calib-sec --no-gate`、`tools/preflight.py`、`tools/demo_launcher.py`、`firmware/build_channels.sh`、`docs/finals/channel_sop.md`、`tests/`（合成 CSI，14 passed）。實機與真實資料驗證待開發機
 - 12/15：fork 到 MickXie、建立交接機制（本檔與 plan.md）
