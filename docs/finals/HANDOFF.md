@@ -2,7 +2,7 @@
 
 > 完整計畫：[`docs/finals/plan.md`](plan.md)（W1～W9、取捨順序、當天清單）。
 > 這份檔案只記「現在做到哪、下一步做什麼、要注意什麼」。**每次停下來前都要更新這份並 push。**
-> 最後更新：2026/12/15（W1／W2 程式完成）
+> 最後更新：2026/12/15（W1／W2 程式、W6 海報初稿完成）
 
 ## 怎麼接手（給下一個 Claude Code / 組員）
 1. `git clone https://github.com/MickXie/wifi-csi-guardian.git`（fork；原始 repo 是 `OscarAFK-code/wifi-csi-guardian`，MickXie 沒有推送權限）
@@ -42,7 +42,8 @@
 | 交接機制（本檔、plan.md） | — | ✅ | `finals/handoff` | |
 | W2 觀察品質閘門 | P0 | 🧪 | `finals/realtime-w1w2` | 程式＋14 個測試完成；待開發機跑 `gate_check.py` 與實機拔線測試 |
 | W1 展場模式、preflight、launcher、換頻道 SOP | P0 | 🧪 | `finals/realtime-w1w2` | 程式完成（合成資料測過）；待開發機：編三種頻道韌體、預演 |
-| W6 海報、短片、解說稿 | P1 | ⏳ | `finals/poster` | 海報 12/17 晚定稿、12/18 送印 |
+| W6 海報 | P1 | 🔄 | `finals/poster` | 初稿完成（1 頁 A1 向量 PDF）；待：全員審稿、QR（影片／說明書連結）、W3 一句話、圖 3 字太小 → 12/17 晚定稿、12/18 送印 |
+| W6 短片、解說稿 | P1 | ⏳ | — | |
 | W3 日常使用誤報 | P1 | ⏳ | — | 開發機＋浴室錄製 |
 | W4 事件紀錄、每日統計、LLM 報告、儀表板 | P1 | ⏳ | `finals/dashboard` | |
 | W5 架構文件 | P1 | ⏳ | `finals/architecture` | |
@@ -67,12 +68,25 @@ bash firmware/build_channels.sh                 # ⑥ 頻道 1/6/11 韌體 → �
 - 預演：照 `results/finals/booth_rehearsal.md` 填；誤報太多只調 `config/booth.yaml`
 - ⚠ 如果 ① 的數字和以前不一樣：**不要合併**，先比對 `--no-gate`（閘門關掉應該完全一樣）
 
+## 海報怎麼產生（任何一台 Mac）
+```bash
+git fetch origin && git switch finals/poster
+pip install playwright segno && python -m playwright install chromium
+cp docs/finals/poster/team.example.json docs/finals/poster/team.local.json   # 填姓名、指導老師、影片／說明書網址（不進 git）
+python docs/finals/poster/build_poster.py       # → docs/finals/poster/out/poster_A1.pdf（含姓名，不進 git）
+```
+- 內容改 `poster.html`；字級規定：標題 ≥ 90 pt、小標 ≥ 40 pt、內文 ≥ 24 pt。程式會檢查是否超出版面
+- 海報待辦：① 圖 3 是報告用的圖，坐標軸字在 A1 上太小 → 開發機用 `ml/report_figs.py` 出一張大字版（或只留右半）② `daily_use_line` 填 W3 結論（沒做就留空，不要放假數字）③ GitHub QR 目前指向原始 repo `OscarAFK-code/wifi-csi-guardian`
+- 送印前：輸出店確認「A1 實際尺寸、不縮放、出血 0」
+
 ## 需要使用者決定或提供
 - 零件實際購買價格（W8 Q11）
 - LLM API key（W4；沒有也行，會退回規則版）
 - 決賽短片的 YouTube 連結（W6 QR code）
-- 隊名、學校、指導老師要不要上海報（海報會公開展示，但不進 git 也可以：用本機設定檔填）
+- 決賽短片與作品說明書要放哪個連結（海報 QR code）
+- 海報 GitHub QR 要指向原始 repo 還是 fork
 
 ## 工作紀錄（新的寫在最上面）
+- 12/15：W6 海報初稿（分支 `finals/poster`）：HTML/CSS → Playwright → A1 向量 PDF，1 頁、594×841 mm 驗證通過
 - 12/15：W1／W2 程式完成（分支 `finals/realtime-w1w2`）：`ml/quality_gate.py`、`realtime.py --mode booth --calib-sec --no-gate`、`tools/preflight.py`、`tools/demo_launcher.py`、`firmware/build_channels.sh`、`docs/finals/channel_sop.md`、`tests/`（合成 CSI，14 passed）。實機與真實資料驗證待開發機
 - 12/15：fork 到 MickXie、建立交接機制（本檔與 plan.md）

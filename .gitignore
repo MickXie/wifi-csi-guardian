@@ -39,3 +39,8 @@ data/events.db
 !.env.example
 config/*.local.*
 results/finals/raw/
+
+# 海報：姓名與輸出（含個資）不進 git
+docs/finals/poster/team.local.json
+docs/finals/poster/out/
+**/*.local.json
