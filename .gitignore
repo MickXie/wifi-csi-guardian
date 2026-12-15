@@ -31,3 +31,11 @@ secrets.*
 # scikit-learn 模型
 models/*.joblib
 video/
+
+# 決賽（2026/12/15 起）：事件資料庫、本機設定、金鑰
+data/events.db
+*.db
+.env.*
+!.env.example
+config/*.local.*
+results/finals/raw/
