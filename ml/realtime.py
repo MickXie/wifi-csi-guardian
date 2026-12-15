@@ -11,6 +11,14 @@ realtime.py — 即時跌倒偵測（和訓練共用同一套前處理、特徵�
   另外每 0.5 秒用活動 RF 顯示目前狀態（參考用，期末考 macro F1 只有 0.32）
 Telegram（可選）：執行前在終端機設定環境變數 TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID（不要寫進程式或 git）
 每次即時執行都會把原始資料存成 data/raw/<日期>/realtime_<時間>.csv（格式和 csi_logger 一樣），之後可以重播
+
+決賽新增（2026/12/15）：
+  --mode bathroom（預設）：凍結的最終版 RF（期末考 7/12、5.7 次/時），模型與門檻都不改
+  --mode booth：展場模式。大廳和浴室環境完全不同，浴室訓練的 RF 搬不過去，所以改用「現場校正 + 規則」：
+                尖峰（相對現場基準）→ 之後 2.5～7.5 秒不動 → 警報。門檻在 config/booth.yaml，只在預演時調
+  --calib-sec：校正秒數（預設 60，展場可用 20～30）
+  觀察品質閘門（ml/quality_gate.py，W2）：封包太少、遺失太多、資料中斷、環境太吵時顯示「無法判定」並停止發跌倒警報；
+                --no-gate 關掉（重現初賽重播驗證時用）
 """
 import argparse
 import json
@@ -30,6 +38,7 @@ import candidates as cands
 from dataset import CLASSES, FS, ROOT, Calib
 from features import window_features
 from prep import amp_norm, load_csv
+from quality_gate import DEGRADED, OK, UNAVAILABLE, QualityGate, load_config
 
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 from csi_common import CSIParser  # noqa: E402
@@ -41,6 +50,9 @@ CAL_WIN, CAL_STEP = 20.0, 5.0
 MI_WIN, MI_HOP = int(0.5 * FS), FS // 10
 KEEP = 60 * FS          # 記憶體裡保留最近 60 秒
 COOLDOWN = 15.0         # 15 秒內的多次警報只通知一次（和評估的 MERGE 一樣）
+GATE_LOOKBACK = 12.0    # 候選的特徵窗（尖峰前 4 秒～後 7.5 秒）+ 判斷延遲；這段時間碰到「無法判定」就不發警報
+SYS_NOTIFY_AFTER = 10.0  # 「無法判定」持續這麼久才推播「系統暫時無法監測」（避免一閃就通知家屬）
+BOOTH_CONFIG = os.path.join(ROOT, "config", "booth.yaml")
 CN = {"empty": "沒人", "active": "活動", "still": "靜止", "fall": "跌倒", "lying": "躺地"}
 
 
@@ -74,8 +86,11 @@ class Buf:
 
 
 class Engine:
-    def __init__(self, model, on_alarm=None, log=print):
+    def __init__(self, model, on_alarm=None, log=print, gate=None, cal_sec=CAL_SEC):
         self.m = model
+        self.gate, self.gate_now = gate, None     # 品質閘門（可選）；gate_now = 主機時間，由 drain() 設定
+        self.cal_sec = float(cal_sec)
+        self.suppressed = []                     # 因為品質不足沒發出的警報 (t, p, 原因)
         self.thr = float(model["fall_threshold"])
         self.k = float(model["k_cand"])
         self.n_smooth = int(model["smooth"])
@@ -101,7 +116,9 @@ class Engine:
         self.state, self.state_p = None, None
         self.last_alarm = -np.inf
         self.next_state_t = None
-        self.log(f"[重設] {why}：重新校正（浴室要沒人 {CAL_SEC:.0f} 秒）")
+        if getattr(self, "gate", None) is not None:
+            self.gate.reset()
+        self.log(f"[重設] {why}：重新校正（要沒人 {self.cal_sec:.0f} 秒）")
 
     # ---------------- 輸入：一批封包 ----------------
     def feed(self, lts, agc, fft, raw):
@@ -187,11 +204,11 @@ class Engine:
             return
         now = self.mi.T[-1]
         if self.cal is None:
-            if now - self.t_start >= CAL_SEC:
+            if now - self.t_start >= self.cal_sec:
                 self._calibrate()
             return
         self._candidates(now)
-        if now >= self.next_state_t and self.sm.n >= 2 * FS:
+        if "window_model" in self.m and now >= self.next_state_t and self.sm.n >= 2 * FS:
             self.next_state_t = now + 0.5
             f = window_features(self.sm.X[-2 * FS:], self.cal.profile)
             p = np.zeros(len(CLASSES))
@@ -202,17 +219,20 @@ class Engine:
     def _calibrate(self):
         tm, mi = self.mi.T, self.mi.X
         best = None
-        for a in np.arange(self.t_start + 1.0, tm[-1] - CAL_WIN + 1e-6, CAL_STEP):
-            m = (tm >= a) & (tm < a + CAL_WIN)
+        win = min(CAL_WIN, max(5.0, self.cal_sec - 2.0))      # 校正時間短（展場 20～30 秒）時，挑的視窗跟著縮短
+        for a in np.arange(self.t_start + 1.0, tm[-1] - win + 1e-6, CAL_STEP if win >= CAL_WIN else 1.0):
+            m = (tm >= a) & (tm < a + win)
             if m.sum() and (best is None or np.median(mi[m]) < best[1]):
                 best = (a, float(np.median(mi[m])))
         a = best[0]
         t = self.sm.T
-        prof = self.sm.X[(t >= a) & (t < a + CAL_WIN)].mean(axis=0)
-        self.cal = Calib(prof, a, a + CAL_WIN, best[1])
+        prof = self.sm.X[(t >= a) & (t < a + win)].mean(axis=0)
+        self.cal = Calib(prof, a, a + win, best[1])
+        if self.gate is not None:
+            self.gate.set_calibration(best[1])
         self.detect_from = tm[-1] - cands.PRE[0]          # 候選至少要有完整的「尖峰前 4 秒」
         self.next_state_t = tm[-1]
-        self.log(f"[校正完成] 最安靜 20 秒的動作指數 {best[1]:.3f}｜候選門檻 {self.k} 倍 = {self.k * best[1]:.3f}"
+        self.log(f"[校正完成] 最安靜 {win:.0f} 秒的動作指數 {best[1]:.3f}｜候選門檻 {self.k} 倍 = {self.k * best[1]:.3f}"
                  f"｜跌倒機率門檻 {self.thr:.2f}")
 
     def _candidates(self, now):
@@ -229,6 +249,12 @@ class Engine:
             f = cands.features(S, tm, mi, i, self.cal)
             p = float(self.m["fall_model"].predict_proba(np.array([f], np.float32))[0, 1])
             alarm = p >= self.thr
+            if alarm and self.gate is not None and self.gate_now is not None \
+                    and self.gate.blocked_since(self.gate_now, GATE_LOOKBACK):
+                why = self.gate.shown.text()
+                self.suppressed.append((c, p, why))
+                self.log(f"   候選 {c - self.t_start:7.1f} 秒｜P(跌倒) {p:.2f}｜品質不足，不發警報（{why}）")
+                alarm = False
             self.cands.append((c, p, alarm))
             self.all_cands.append((self.seg, c, p, alarm))
             self.log(f"   候選 {c - self.t_start:7.1f} 秒｜尖峰 {mi[i] / self.cal.mi:5.1f} 倍｜P(跌倒) {p:.2f}"
@@ -236,6 +262,34 @@ class Engine:
             if alarm and c - self.last_alarm >= COOLDOWN:
                 self.last_alarm = c
                 self.on_alarm(c, p)
+
+
+class BoothRule:
+    """展場模式的「模型」：和 RF 吃同一組 33 個候選特徵（candidates.features，都是 ÷ 現場校正值的倍數），
+    但用看得懂的規則判斷：尖峰夠高、倒下後 2.5～7.5 秒夠靜。輸出 P = 符合的條件比例（3 條全中 = 1.0）"""
+
+    DEFAULTS = {"k_cand": 3.5, "smooth": 10, "peak_x_min": 4.0, "post_mean_max": 1.8, "post_frac_lt2_min": 0.7}
+
+    def __init__(self, path=BOOTH_CONFIG):
+        cfg = dict(self.DEFAULTS)
+        if os.path.exists(path):
+            cfg.update({k: v for k, v in load_config(path).items() if k in self.DEFAULTS})
+        self.cfg = cfg
+        n = cands.NAMES
+        self.i_peak, self.i_post, self.i_frac = n.index("peak_x"), n.index("post_mean_x"), n.index("post_frac_lt2")
+
+    def predict_proba(self, X):
+        X = np.asarray(X, float)
+        c = self.cfg
+        ok = np.c_[X[:, self.i_peak] >= c["peak_x_min"], X[:, self.i_post] <= c["post_mean_max"],
+                   X[:, self.i_frac] >= c["post_frac_lt2_min"]]
+        p = ok.mean(axis=1)
+        return np.c_[1 - p, p]
+
+    def as_model(self):
+        """包成和 joblib 模型一樣的 dict，Engine 不用改"""
+        return {"fall_model": self, "fall_threshold": 0.99, "k_cand": float(self.cfg["k_cand"]),
+                "smooth": int(self.cfg["smooth"]), "mode": "booth"}
 
 
 class _View:
@@ -262,6 +316,12 @@ class Alerts:
         if all(self.tg):
             threading.Thread(target=self._telegram, args=(msg,), daemon=True).start()
 
+    def system(self, msg):
+        """系統狀態通知（例如「系統暫時無法監測」），不是跌倒警報：不出語音"""
+        print(f"\n[系統通知] {msg}", flush=True)
+        if all(self.tg):
+            threading.Thread(target=self._telegram, args=(msg,), daemon=True).start()
+
     def _telegram(self, msg):
         try:
             data = urllib.parse.urlencode({"chat_id": self.tg[1], "text": msg}).encode()
@@ -279,6 +339,9 @@ class SerialReader(threading.Thread):
         self.ser = serial.Serial(port, baud, timeout=0.2)     # 只開埠、不碰 DTR/RTS → 不會重開 B（增益保持）
         self.q, self.save_path, self.alive = q, save_path, True
         self.n_ok = 0
+
+    def clock(self):
+        return time.time()
 
     def run(self):
         parser = CSIParser()
@@ -303,8 +366,9 @@ class SerialReader(threading.Thread):
                     or info.get("agc_gain") is None or info.get("fft_gain") is None):
                 continue
             self.n_ok += 1
-            self.q.put((info["local_timestamp"], info["agc_gain"], info["fft_gain"], info["raw"]))
-            rows.append(f"{time.time():.4f},{info['local_timestamp']},{info['id']},{info['rssi']},"
+            th = time.time()
+            self.q.put((info["local_timestamp"], info["agc_gain"], info["fft_gain"], info["raw"], info["id"] or 0, th))
+            rows.append(f"{th:.4f},{info['local_timestamp']},{info['id']},{info['rssi']},"
                         f"{info['agc_gain']},{info['fft_gain']},{info['comp_gain']},"
                         f"{' '.join(map(str, info['raw']))}\n")
             if len(rows) >= 200:
@@ -323,8 +387,15 @@ class SimReader(threading.Thread):
         self.i0 = int(np.searchsorted(self.d["th"], t_from)) if t_from else 0
         self.q, self.speed, self.alive, self.n_ok = q, speed, True, 0
 
+    def clock(self):
+        """模擬的「主機時間」：錄製時的 t_host 照倍速往前走（資料播完、被暫停時也會繼續走 → 能測資料中斷）"""
+        if not hasattr(self, "t0w"):
+            return float(self.d["th"][self.i0])
+        return float(self.d["th"][self.i0]) + (time.time() - self.t0w) * self.speed
+
     def run(self):
-        d, t0w = self.d, time.time()
+        d = self.d
+        t0w = self.t0w = time.time()
         t0 = d["th"][self.i0]
         for i in range(self.i0, len(d["th"])):
             if not self.alive:
@@ -332,7 +403,8 @@ class SimReader(threading.Thread):
             wait = (d["th"][i] - t0) / self.speed - (time.time() - t0w)
             if wait > 0:
                 time.sleep(wait)
-            self.q.put((int(d["lts"][i]), int(d["agc"][i]), int(d["fft"][i]), d["raw"][i]))
+            self.q.put((int(d["lts"][i]), int(d["agc"][i]), int(d["fft"][i]), d["raw"][i], int(d["ids"][i]),
+                        float(d["th"][i])))
             self.n_ok += 1
 
 
@@ -345,12 +417,54 @@ def drain(q, eng, max_items=5000):
             break
     if items:
         lts = [a[0] for a in items]
+        gate = eng.gate
+        if gate is not None:
+            gate.add_packets([a[5] for a in items], [a[4] for a in items])
+            eng.gate_now = items[-1][5]
+            n0 = eng.mi.g0 + eng.mi.n
         eng.feed(lts, [a[1] for a in items], [a[2] for a in items], np.array([a[3] for a in items], np.int16))
+        if gate is not None:
+            new = eng.mi.g0 + eng.mi.n - n0
+            if 0 < new <= eng.mi.n:
+                gate.add_mi(eng.mi.X[-new:])
     return len(items)
 
 
+class GateWatcher:
+    """每 1 秒評估一次品質；「無法判定」持續 SYS_NOTIFY_AFTER 秒推播一次，恢復時再推播一次"""
+
+    def __init__(self, eng, reader, alerts=None):
+        self.eng, self.reader, self.alerts = eng, reader, alerts
+        self.next_t, self.bad_since, self.notified = None, None, False
+        self.q = None
+
+    def tick(self):
+        gate = self.eng.gate
+        if gate is None:
+            return None
+        now = self.reader.clock()
+        if self.next_t is not None and now < self.next_t:
+            return self.q
+        self.next_t = now + 1.0
+        self.q = gate.evaluate(now, calibrated=self.eng.cal is not None)
+        if self.q.state == UNAVAILABLE and self.eng.cal is not None:
+            self.bad_since = self.bad_since if self.bad_since is not None else now
+            if not self.notified and now - self.bad_since >= SYS_NOTIFY_AFTER and self.alerts:
+                self.alerts.system(f"浴室守護系統暫時無法監測（{self.q.text()}），請確認設備或直接聯絡長輩。")
+                self.notified = True
+        elif self.q.state != UNAVAILABLE:
+            if self.notified and self.alerts:
+                self.alerts.system("浴室守護系統已恢復監測。")
+            self.bad_since, self.notified = None, False
+        return self.q
+
+
 # ---------------- 畫面（demo 用） ----------------
-def run_gui(eng, q, alerts, reader, snapshot=None, seconds=0.0):
+MODE_ZH = {"bathroom": "浴室模式：凍結模型（隨機森林）", "booth": "展場模式：現場校正＋規則",
+           "replay": "重播浴室真實資料：凍結模型"}
+
+
+def run_gui(eng, q, alerts, reader, snapshot=None, seconds=0.0, mode="bathroom", watcher=None):
     import matplotlib
     if snapshot:
         matplotlib.use("Agg")
@@ -364,12 +478,14 @@ def run_gui(eng, q, alerts, reader, snapshot=None, seconds=0.0):
     ax0.set_axis_off()
     status = ax0.text(0.5, 0.5, "", ha="center", va="center", fontsize=26, weight="bold",
                       transform=ax0.transAxes)
+    head = fig.text(0.01, 0.985, "", ha="left", va="top", fontsize=11, color="#222")
     sub = ax0.text(0.5, 0.02, "", ha="center", va="bottom", fontsize=11, transform=ax0.transAxes, color="#333")
     SPAN = 30.0
     img = ax1.imshow(np.zeros((114, int(SPAN * FS))), aspect="auto", origin="lower", cmap="RdBu_r",
                      vmin=-25, vmax=25, extent=[-SPAN, 0, 0, 114])
     ax1.set_ylabel("子載波")
-    ax1.set_title("WiFi CSI（和空浴室的差異，%）", fontsize=11)
+    ref_zh = "現場基準" if mode == "booth" else "空浴室"
+    ax1.set_title(f"WiFi CSI（和{ref_zh}的差異，%）", fontsize=11)
     line, = ax2.plot([], [], color="#264653", lw=1.5)
     ax2.axhline(1, color="k", lw=0.7)
     thr_line = ax2.axhline(3.5, color="#e76f51", ls="--", lw=1)
@@ -377,21 +493,29 @@ def run_gui(eng, q, alerts, reader, snapshot=None, seconds=0.0):
     ax2.set_ylim(0.3, 60)
     ax2.set_xlim(-SPAN, 0)
     ax2.set_xlabel("秒（0 = 現在）")
-    ax2.set_ylabel("動作指數 ÷ 空浴室")
+    ax2.set_ylabel(f"動作指數 ÷ {ref_zh}")
     ax2.grid(alpha=0.3)
     ax2.set_title("動作指數（虛線 = 跌倒候選門檻；點 = 模型判斷過的候選）", fontsize=11)
     marks = ax2.scatter([], [], s=60, zorder=5)
 
     def update(_):
         drain(q, eng)
+        qa = watcher.tick() if watcher else None
+        cal_txt = f"{eng.cal.mi:.3f}" if eng.cal is not None else "校正中"
+        if qa is not None:
+            head.set_text(f"{MODE_ZH.get(mode, mode)}｜封包 {qa.pkt_rate:4.0f} 筆/秒｜遺失 {qa.loss:5.1%}｜"
+                          f"校正基準 {cal_txt}｜觀察品質：{qa.text()}")
+        else:
+            head.set_text(f"{MODE_ZH.get(mode, mode)}｜校正基準 {cal_txt}｜觀察品質閘門：關閉")
         if not eng.sm.n:
             status.set_text("等待 B 的資料…")
             return
         now = eng.sm.T[-1]
         t0 = now - SPAN
         if eng.cal is None:
-            left = CAL_SEC - (now - (eng.t_start or now))
-            status.set_text(f"校正中：請保持浴室沒人（{max(left, 0):.0f} 秒）")
+            left = eng.cal_sec - (now - (eng.t_start or now))
+            where = "現場" if mode == "booth" else "浴室"
+            status.set_text(f"校正中：請保持{where}沒人（{max(left, 0):.0f} 秒）")
             fig.patch.set_facecolor("#e9ecef")
             ref = eng.sm.X.mean(axis=0)
             base = np.median(eng.mi.X) if eng.mi.n else 1.0
@@ -401,11 +525,17 @@ def run_gui(eng, q, alerts, reader, snapshot=None, seconds=0.0):
             if alarm_on:
                 status.set_text(f"【跌倒警報】{alerts.last_text}")
                 fig.patch.set_facecolor("#ffb3a7")
+            elif qa is not None and qa.state == UNAVAILABLE:
+                status.set_text(f"無法判定：{'、'.join(qa.reasons)}")
+                fig.patch.set_facecolor("#cfd2d6")
+            elif qa is not None and qa.state == DEGRADED:
+                status.set_text("監測中（品質下降）")
+                fig.patch.set_facecolor("#fff3b0")
             else:
                 status.set_text("監測中")
                 fig.patch.set_facecolor("#d8f3dc")
-            st = CN.get(eng.state, "…")
-            sub.set_text(f"活動狀態（參考）：{st}　｜　已判斷候選 {len(eng.cands)} 個、警報 "
+            st = f"活動狀態（參考）：{CN.get(eng.state, '…')}　｜　" if mode != "booth" else ""
+            sub.set_text(f"{st}已判斷候選 {len(eng.cands)} 個、警報 "
                          f"{sum(a for _, _, a in eng.cands)} 次　｜　每秒 {reader.n_ok / max(time.time() - T0, 1):.0f} 筆")
             thr_line.set_ydata([eng.k, eng.k])
         m = eng.sm.T >= t0
@@ -442,18 +572,33 @@ def run_gui(eng, q, alerts, reader, snapshot=None, seconds=0.0):
 
 
 # ---------------- 重播驗證 ----------------
-def replay(path, model, chunk=9, t_from=None):
-    """t_from（Mac 時間）：從這個時間開始餵，模擬「浴室沒人時才按下啟動」"""
-    d = load_csv(path)
+def replay(path, model, chunk=9, t_from=None, gate=None, cal_sec=CAL_SEC, d=None):
+    """t_from（Mac 時間）：從這個時間開始餵，模擬「浴室沒人時才按下啟動」
+    gate：品質閘門（可選）。用錄製時的 t_host 當時鐘，每 1 秒評估一次；d：已讀好的資料（人為掉包測試用）"""
+    d = load_csv(path) if d is None else d
     if t_from is not None:
         k = d["th"] >= t_from
         d = {key: (v[k] if isinstance(v, np.ndarray) and len(v) == len(k) else v) for key, v in d.items()}
     logs = []
-    eng = Engine(model, on_alarm=lambda c, p: None, log=lambda s: (logs.append(s), print(s)))
+    eng = Engine(model, on_alarm=lambda c, p: None, log=lambda s: (logs.append(s), print(s)), gate=gate,
+                 cal_sec=cal_sec)
     t0 = time.time()
+    next_eval = d["th"][0] + 1.0
     for a in range(0, len(d["lts"]), chunk):
         b = a + chunk
+        if gate is not None:
+            th = d["th"][a:b]
+            while next_eval <= th[0]:                         # 資料中斷：中間沒有封包的秒數也要評估
+                gate.evaluate(next_eval, calibrated=eng.cal is not None)
+                next_eval += 1.0
+            gate.add_packets(th, d["ids"][a:b])
+            eng.gate_now = th[-1]
+            n0 = eng.mi.g0 + eng.mi.n
         eng.feed(d["lts"][a:b], d["agc"][a:b], d["fft"][a:b], d["raw"][a:b])
+        if gate is not None:
+            new = eng.mi.g0 + eng.mi.n - n0
+            if 0 < new <= eng.mi.n:
+                gate.add_mi(eng.mi.X[-new:])
     print(f"重播 {len(d['lts'])} 筆（{len(d['lts']) / 90:.0f} 秒的資料）用了 {time.time() - t0:.1f} 秒")
     return d, eng
 
@@ -471,13 +616,27 @@ def main():
     ap.add_argument("--from-sec", type=float, default=0.0, help="--simulate 從檔案第幾秒開始")
     ap.add_argument("--snapshot", help="不開視窗，跑 --seconds 秒後把畫面存成這個 png（測試用）")
     ap.add_argument("--seconds", type=float, default=30.0)
+    ap.add_argument("--mode", choices=["bathroom", "booth"], default="bathroom",
+                    help="bathroom：凍結的 RF（預設）；booth：展場模式（現場校正＋規則，config/booth.yaml）")
+    ap.add_argument("--calib-sec", type=float, default=CAL_SEC, help="校正秒數（預設 60；展場可用 20～30）")
+    ap.add_argument("--no-gate", action="store_true", help="關掉觀察品質閘門（重現初賽重播驗證時用）")
     args = ap.parse_args()
-    import joblib
-    model = joblib.load(args.model)
-    print(f"模型：{os.path.relpath(args.model, ROOT)}｜候選 {model['k_cand']} 倍、門檻 {model['fall_threshold']:.2f}、"
-          f"平滑 {model['smooth']} 點")
+    if args.mode == "booth":
+        rule = BoothRule()
+        model = rule.as_model()
+        print(f"展場模式：規則 {rule.cfg}（config/booth.yaml；浴室模型不使用）")
+    else:
+        import joblib
+        model = joblib.load(args.model)
+        print(f"模型：{os.path.relpath(args.model, ROOT)}｜候選 {model['k_cand']} 倍、門檻 {model['fall_threshold']:.2f}、"
+              f"平滑 {model['smooth']} 點")
+    gate = None if args.no_gate else QualityGate(load_config())
+    print("觀察品質閘門：" + ("關閉" if gate is None else "開啟（config/quality_gate.yaml）"))
     if args.replay:
-        replay(args.replay, model)
+        _, eng = replay(args.replay, model, gate=gate, cal_sec=args.calib_sec)
+        if gate is not None:
+            print("品質狀態比例：" + "、".join(f"{k} {v:.1%}" for k, v in gate.summary().items())
+                  + f"｜因品質不足沒發的警報 {len(eng.suppressed)} 次")
         return
     day = datetime.now().strftime("%Y%m%d")
     os.makedirs(os.path.join(ROOT, "data", "raw", day), exist_ok=True)
@@ -485,7 +644,7 @@ def main():
     q = queue.Queue()
     alerts = Alerts(voice=not args.no_voice)
     print("Telegram：" + ("已設定" if all(alerts.tg) else "沒有設定（只用畫面和語音）"))
-    eng = Engine(model, on_alarm=alerts)
+    eng = Engine(model, on_alarm=alerts, gate=gate, cal_sec=args.calib_sec)
     if args.simulate:
         d0 = load_csv(args.simulate)
         reader = SimReader(args.simulate, q, args.speed, t_from=d0["th"][0] + args.from_sec)
@@ -495,15 +654,22 @@ def main():
         reader = SerialReader(args.port, args.baud, q, save)
         print(f"原始資料存到 {os.path.relpath(save, ROOT)}")
     reader.start()
+    watcher = GateWatcher(eng, reader, alerts) if gate is not None else None
+    mode = "replay" if (args.simulate and args.mode == "bathroom") else args.mode
     try:
         if args.snapshot:
-            run_gui(eng, q, alerts, reader, snapshot=args.snapshot, seconds=args.seconds)
+            run_gui(eng, q, alerts, reader, snapshot=args.snapshot, seconds=args.seconds, mode=mode, watcher=watcher)
         elif args.no_gui:
+            last = None
             while True:
                 drain(q, eng)
+                qa = watcher.tick() if watcher else None
+                if qa is not None and qa.state != last:
+                    print(f"[觀察品質] {qa.text()}", flush=True)
+                    last = qa.state
                 time.sleep(0.1)
         else:
-            run_gui(eng, q, alerts, reader)
+            run_gui(eng, q, alerts, reader, mode=mode, watcher=watcher)
     except KeyboardInterrupt:
         pass
     finally:
